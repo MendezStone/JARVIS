@@ -1,0 +1,3 @@
+# JARVIS dependencies
+anthropic>=0.40.0
+rich>=13.7.0
