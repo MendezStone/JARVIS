@@ -5,4 +5,4 @@ real tools (Python, files, shell, web search), remembers across sessions, and
 streams its reasoning back to you.
 """
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"

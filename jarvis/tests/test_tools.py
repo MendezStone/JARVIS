@@ -23,6 +23,11 @@ def _registry(tmp_path):
     return build_registry(config, store), store
 
 
+# --------------------------------------------------------------------------- #
+# Memory (facts)
+# --------------------------------------------------------------------------- #
+
+
 def test_memory_store_roundtrip(tmp_path):
     store = Store(os.path.join(tmp_path, "m.json"))
     store.set_fact("name", "Tony")
@@ -31,6 +36,19 @@ def test_memory_store_roundtrip(tmp_path):
     assert Store(os.path.join(tmp_path, "m.json")).get_fact("name") == "Tony"
     assert store.delete_fact("name") is True
     assert store.get_fact("name") is None
+
+
+def test_manage_memory_tool(tmp_path):
+    registry, _ = _registry(tmp_path)
+    mem = registry.get("manage_memory")
+    assert "Remembered" in mem.handler({"action": "set", "key": "color", "value": "red"})
+    assert "red" in mem.handler({"action": "get", "key": "color"})
+    assert "Forgotten" in mem.handler({"action": "delete", "key": "color"})
+
+
+# --------------------------------------------------------------------------- #
+# Tasks
+# --------------------------------------------------------------------------- #
 
 
 def test_tasks(tmp_path):
@@ -43,20 +61,51 @@ def test_tasks(tmp_path):
     assert store.all_tasks() == []
 
 
-def test_manage_memory_tool(tmp_path):
-    registry, _ = _registry(tmp_path)
-    mem = registry.get("manage_memory")
-    assert "Remembered" in mem.handler({"action": "set", "key": "color", "value": "red"})
-    assert "red" in mem.handler({"action": "get", "key": "color"})
-    assert "Forgotten" in mem.handler({"action": "delete", "key": "color"})
-
-
 def test_manage_tasks_tool(tmp_path):
     registry, _ = _registry(tmp_path)
     tasks = registry.get("manage_tasks")
     assert "Added task #1" in tasks.handler({"action": "add", "text": "ship it"})
     assert "ship it" in tasks.handler({"action": "list"})
     assert tasks.handler({"action": "complete", "id": 1}) == "Done."
+
+
+# --------------------------------------------------------------------------- #
+# Notes
+# --------------------------------------------------------------------------- #
+
+
+def test_notes_roundtrip(tmp_path):
+    store = Store(os.path.join(tmp_path, "m.json"))
+    nid = store.add_note("Meeting summary", "Agreed on Q3 roadmap.")
+    note = store.get_note(nid)
+    assert note is not None
+    assert note["title"] == "Meeting summary"
+    assert "Q3" in note["content"]
+    assert store.update_note(nid, "Updated content.") is True
+    assert store.get_note(nid)["content"] == "Updated content."
+    results = store.search_notes("Updated")
+    assert any(n["id"] == nid for n in results)
+    assert store.delete_note(nid) is True
+    assert store.get_note(nid) is None
+
+
+def test_manage_notes_tool(tmp_path):
+    registry, _ = _registry(tmp_path)
+    notes = registry.get("manage_notes")
+    result = notes.handler({"action": "add", "title": "Ideas", "content": "Use more tools."})
+    assert "Note #1 saved" in result
+    listing = notes.handler({"action": "list"})
+    assert "Ideas" in listing
+    got = notes.handler({"action": "get", "id": 1})
+    assert "Use more tools" in got
+    search = notes.handler({"action": "search", "query": "tools"})
+    assert "Use more tools" in search
+    assert notes.handler({"action": "delete", "id": 1}) == "Deleted."
+
+
+# --------------------------------------------------------------------------- #
+# Core tools
+# --------------------------------------------------------------------------- #
 
 
 def test_run_python_tool(tmp_path):
@@ -84,11 +133,58 @@ def test_file_tools(tmp_path):
     assert "note.txt" in listing
 
 
+def test_delete_file_tool(tmp_path):
+    registry, _ = _registry(tmp_path)
+    target = os.path.join(tmp_path, "to_delete.txt")
+    registry.get("write_file").handler({"path": target, "content": "bye"})
+    assert os.path.exists(target)
+    result = registry.get("delete_file").handler({"path": target})
+    assert "Deleted" in result
+    assert not os.path.exists(target)
+    # Deleting a non-existent file returns an error message.
+    result = registry.get("delete_file").handler({"path": target})
+    assert "No such file" in result
+
+
+def test_find_files_tool(tmp_path):
+    registry, _ = _registry(tmp_path)
+    # Create some files.
+    for name in ("a.py", "b.py", "c.txt"):
+        open(os.path.join(tmp_path, name), "w").close()
+    result = registry.get("find_files").handler({"pattern": "*.py", "directory": str(tmp_path)})
+    assert "a.py" in result
+    assert "b.py" in result
+    assert "c.txt" not in result
+
+
+def test_search_files_tool(tmp_path):
+    registry, _ = _registry(tmp_path)
+    target = os.path.join(tmp_path, "code.py")
+    with open(target, "w") as f:
+        f.write("def hello():\n    print('Hello, world!')\n")
+    result = registry.get("search_files").handler(
+        {"pattern": "Hello", "directory": str(tmp_path), "file_pattern": "**/*.py"}
+    )
+    assert "Hello" in result
+    assert "code.py" in result
+
+
+# --------------------------------------------------------------------------- #
+# Confirmation flags
+# --------------------------------------------------------------------------- #
+
+
 def test_confirmation_flags(tmp_path):
     registry, _ = _registry(tmp_path)
     assert registry.get("run_shell").requires_confirmation is True
     assert registry.get("write_file").requires_confirmation is True
+    assert registry.get("edit_file").requires_confirmation is True
+    assert registry.get("delete_file").requires_confirmation is True
     assert registry.get("run_python").requires_confirmation is False
+    assert registry.get("read_file").requires_confirmation is False
+    assert registry.get("find_files").requires_confirmation is False
+    assert registry.get("search_files").requires_confirmation is False
+    assert registry.get("http_request").requires_confirmation is False
 
 
 if __name__ == "__main__":

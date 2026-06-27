@@ -18,7 +18,13 @@ class Store:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
-        self.data: dict[str, Any] = {"facts": {}, "tasks": [], "_next_task_id": 1}
+        self.data: dict[str, Any] = {
+            "facts": {},
+            "tasks": [],
+            "notes": [],
+            "_next_task_id": 1,
+            "_next_note_id": 1,
+        }
         self._load()
 
     def _load(self) -> None:
@@ -28,10 +34,12 @@ class Store:
                 if isinstance(loaded, dict):
                     self.data.update(loaded)
             except (json.JSONDecodeError, OSError):
-                pass  # Corrupt or unreadable store: start clean rather than crash.
+                pass
         self.data.setdefault("facts", {})
         self.data.setdefault("tasks", [])
+        self.data.setdefault("notes", [])
         self.data.setdefault("_next_task_id", 1)
+        self.data.setdefault("_next_note_id", 1)
 
     def _save(self) -> None:
         tmp = self.path.with_suffix(".tmp")
@@ -94,3 +102,57 @@ class Store:
 
     def open_tasks(self) -> list[dict[str, Any]]:
         return [t for t in self.data["tasks"] if not t["done"]]
+
+    # --- notes (titled, timestamped, searchable) ---
+
+    def add_note(self, title: str, content: str) -> int:
+        with self._lock:
+            note_id = self.data["_next_note_id"]
+            self.data["_next_note_id"] += 1
+            self.data["notes"].append(
+                {
+                    "id": note_id,
+                    "title": title,
+                    "content": content,
+                    "created": time.time(),
+                    "updated": time.time(),
+                }
+            )
+            self._save()
+            return note_id
+
+    def get_note(self, note_id: int) -> dict[str, Any] | None:
+        for note in self.data["notes"]:
+            if note["id"] == note_id:
+                return dict(note)
+        return None
+
+    def update_note(self, note_id: int, content: str) -> bool:
+        with self._lock:
+            for note in self.data["notes"]:
+                if note["id"] == note_id:
+                    note["content"] = content
+                    note["updated"] = time.time()
+                    self._save()
+                    return True
+            return False
+
+    def delete_note(self, note_id: int) -> bool:
+        with self._lock:
+            before = len(self.data["notes"])
+            self.data["notes"] = [n for n in self.data["notes"] if n["id"] != note_id]
+            if len(self.data["notes"]) != before:
+                self._save()
+                return True
+            return False
+
+    def all_notes(self) -> list[dict[str, Any]]:
+        return list(self.data["notes"])
+
+    def search_notes(self, query: str) -> list[dict[str, Any]]:
+        q = query.lower()
+        return [
+            dict(n)
+            for n in self.data["notes"]
+            if q in n["title"].lower() or q in n["content"].lower()
+        ]

@@ -1,8 +1,7 @@
 """Terminal presentation for JARVIS, built on `rich`.
 
-Handles the banner, the streaming render of thinking/answer text, tool-call
-display, and confirmation prompts. All raw model text is printed with markup
-disabled so stray brackets never get interpreted as styling.
+Handles the banner, streaming render of thinking/answer text, markdown
+rendering via Live display, tool-call display, and confirmation prompts.
 """
 
 from __future__ import annotations
@@ -11,16 +10,27 @@ import json
 from typing import Any
 
 from rich.console import Console
+from rich.live import Live
+from rich.markdown import Markdown
 from rich.panel import Panel
 from rich.prompt import Confirm
 
 from . import __version__
+
+# Minimum characters buffered before the Live display starts updating,
+# to avoid flickering on very fast streams.
+_MARKDOWN_REFRESH_HZ = 12
 
 
 class UI:
     def __init__(self, console: Console | None = None) -> None:
         self.console = console or Console()
         self._section: str | None = None  # "thinking" | "answer" | None
+        self._text_buffer: str = ""       # accumulated answer text for markdown render
+        self._live: Live | None = None
+        # Exposed so cli.py can toggle and save conversation text.
+        self.render_markdown: bool = True
+        self.last_response: str = ""      # full text of most recent assistant reply
 
     # --- chrome ---
 
@@ -44,18 +54,32 @@ class UI:
     def prompt(self) -> str:
         return self.console.input("\n[bold green]you ›[/bold green] ")
 
+    def prompt_continue(self) -> str:
+        """Secondary prompt for multi-line input continuation."""
+        return self.console.input("[dim]    … ›[/dim] ")
+
     # --- streaming response ---
 
     def begin_response(self) -> None:
         self._section = None
+        self._text_buffer = ""
+        self.last_response = ""
 
     def on_block_start(self, kind: str) -> None:
         if kind == "thinking":
-            self.console.print("\n[dim italic]💭 ", end="")
+            self.console.print("\n[dim italic]💭 thinking… ", end="")
             self._section = "thinking"
         elif kind == "text":
             self.console.print("\n[bold cyan]⬢ JARVIS[/bold cyan]")
             self._section = "answer"
+            self._text_buffer = ""
+            if self.render_markdown:
+                self._live = Live(
+                    console=self.console,
+                    refresh_per_second=_MARKDOWN_REFRESH_HZ,
+                    vertical_overflow="visible",
+                )
+                self._live.start()
 
     def on_thinking_delta(self, text: str) -> None:
         self.console.print(
@@ -63,14 +87,26 @@ class UI:
         )
 
     def on_text_delta(self, text: str) -> None:
-        self.console.print(text, end="", markup=False, highlight=False, soft_wrap=True)
+        if self._section == "answer" and self.render_markdown and self._live is not None:
+            self._text_buffer += text
+            self._live.update(Markdown(self._text_buffer))
+        else:
+            self.console.print(text, end="", markup=False, highlight=False, soft_wrap=True)
 
     def on_block_stop(self) -> None:
         if self._section == "thinking":
             self.console.print("[/dim italic]")
+        elif self._section == "answer":
+            if self.render_markdown and self._live is not None:
+                self._live.stop()
+                self._live = None
+            self.last_response = self._text_buffer
         self._section = None
 
     def end_response(self) -> None:
+        if self._live is not None:
+            self._live.stop()
+            self._live = None
         self.console.print()
 
     # --- tools ---

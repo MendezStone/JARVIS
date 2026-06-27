@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import datetime as _dt
 import re
+import time
 from typing import Any
 
 import anthropic
@@ -42,20 +43,26 @@ Style:
 - Lead with the answer. Be concise and direct; expand only when it helps.
 - Be warm and lightly witty, but never waste the user's time.
 - After acting with a tool, say briefly what you did and what you found.
+- Responses are rendered as markdown in the terminal — use it freely.
 
 You have real tools — use them instead of guessing:
 - run_python for any calculation, data work, or conversion.
-- read_file / write_file / edit_file / list_directory to work with files.
-- run_shell for system actions (the user approves each one).
+- read_file / write_file / edit_file / delete_file / list_directory for files.
+- find_files to locate files by name pattern (glob).
+- search_files to grep through file contents with context.
+- run_shell for system actions (user approves each one).
+- http_request to call APIs, fetch pages, or test endpoints.
 - web_search for anything current or beyond your training.
 - manage_memory to persist useful facts about the user across sessions.
 - manage_tasks to track the user's to-do list.
+- manage_notes for longer-form persistent notes with titles and search.
 
 Principles:
 - Prefer doing over describing. If a request implies an action you can take, take it.
-- For time-sensitive facts, search the web rather than relying on memory.
+- For time-sensitive facts, search the web rather than relying on training data.
 - When the user shares something worth remembering (preferences, names, context), \
 store it with manage_memory so you recall it next time.
+- For longer content worth keeping (summaries, research, instructions), use manage_notes.
 - Never fabricate tool output or claim you did something you didn't.
 - Before anything destructive or hard to undo, explain what you're about to do.
 
@@ -81,6 +88,12 @@ class Agent:
         self.ui = ui
         self.messages: list[dict[str, Any]] = []
         self.system = build_system_prompt(config, store)
+        self.start_time: float = time.time()
+        # Cumulative token usage across the session.
+        self.input_tokens: int = 0
+        self.output_tokens: int = 0
+        self.cache_read_tokens: int = 0
+        self.cache_write_tokens: int = 0
 
     def reset(self) -> None:
         self.messages.clear()
@@ -88,6 +101,13 @@ class Agent:
 
     def refresh_system(self) -> None:
         self.system = build_system_prompt(self.config, self.store)
+
+    @property
+    def exchange_count(self) -> int:
+        return sum(
+            1 for m in self.messages
+            if m["role"] == "user" and isinstance(m["content"], str)
+        )
 
     # --- public entry point ---
 
@@ -184,6 +204,15 @@ class Agent:
                 elif etype == "content_block_stop":
                     self.ui.on_block_stop()
             message = stream.get_final_message()
+
+        # Accumulate token usage.
+        usage = getattr(message, "usage", None)
+        if usage:
+            self.input_tokens += getattr(usage, "input_tokens", 0)
+            self.output_tokens += getattr(usage, "output_tokens", 0)
+            self.cache_read_tokens += getattr(usage, "cache_read_input_tokens", 0)
+            self.cache_write_tokens += getattr(usage, "cache_creation_input_tokens", 0)
+
         self.ui.end_response()
         return message
 

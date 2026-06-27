@@ -42,6 +42,10 @@ class Config:
     show_thinking: bool = field(
         default_factory=lambda: _env("JARVIS_SHOW_THINKING", "1") not in ("0", "false", "no")
     )
+    # Render model responses as markdown (uses Rich Live display).
+    render_markdown: bool = field(
+        default_factory=lambda: _env("JARVIS_RENDER_MARKDOWN", "1") not in ("0", "false", "no")
+    )
 
     @property
     def is_fable(self) -> bool:
