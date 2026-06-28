@@ -1,0 +1,14 @@
+services:
+  - type: web
+    name: jarvis
+    runtime: python
+    rootDir: web_app
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app:app --host 0.0.0.0 --port $PORT
+    envVars:
+      - key: ANTHROPIC_API_KEY
+        sync: false
+      - key: JARVIS_MODEL
+        value: claude-opus-4-8
+      - key: JARVIS_MAX_TOKENS
+        value: "4096"
