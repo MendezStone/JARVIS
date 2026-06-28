@@ -1,9 +1,9 @@
 """Runtime configuration for JARVIS.
 
-Everything is overridable by environment variable so the assistant can be
-tuned without editing code.
+All settings are overridable by environment variable so the assistant can be
+tuned without editing code. New voice and conversation settings are included
+for the full-capability build.
 """
-
 from __future__ import annotations
 
 import os
@@ -11,12 +11,12 @@ from dataclasses import dataclass, field
 
 
 def _env(name: str, default: str) -> str:
-    value = os.environ.get(name)
-    return value if value else default
+    v = os.environ.get(name)
+    return v if v else default
 
 
 # The latest and most capable Claude models. JARVIS defaults to Opus 4.8 and
-# also understands Fable 5 (which needs adaptive thinking + refusal fallbacks).
+# understands Fable 5 (which needs adaptive thinking + refusal fallbacks).
 FABLE_MODELS = {"claude-fable-5", "claude-mythos-5"}
 
 
@@ -34,13 +34,21 @@ class Config:
     enable_web_search: bool = field(
         default_factory=lambda: _env("JARVIS_WEB_SEARCH", "1") not in ("0", "false", "no")
     )
-    # When true, tools that change the system run without asking first.
     auto_approve: bool = field(
         default_factory=lambda: _env("JARVIS_AUTO_APPROVE", "0") in ("1", "true", "yes")
     )
-    # Show the model's summarized reasoning as it thinks.
     show_thinking: bool = field(
         default_factory=lambda: _env("JARVIS_SHOW_THINKING", "1") not in ("0", "false", "no")
+    )
+    # ── Voice / TTS ───────────────────────────────────────────────────────────
+    enable_tts: bool = field(
+        default_factory=lambda: _env("JARVIS_TTS", "0") in ("1", "true", "yes")
+    )
+    enable_voice_input: bool = field(
+        default_factory=lambda: _env("JARVIS_VOICE_INPUT", "0") in ("1", "true", "yes")
+    )
+    enable_wake_word: bool = field(
+        default_factory=lambda: _env("JARVIS_WAKE_WORD", "0") in ("1", "true", "yes")
     )
 
     @property
@@ -50,3 +58,7 @@ class Config:
     @property
     def memory_path(self) -> str:
         return os.path.join(self.data_dir, "memory.json")
+
+    @property
+    def conversations_path(self) -> str:
+        return os.path.join(self.data_dir, "conversations.json")

@@ -1,3 +1,12 @@
-# JARVIS dependencies
+# Core dependencies
 anthropic>=0.40.0
 rich>=13.7.0
+
+# Optional: voice output (text-to-speech)
+# pip install pyttsx3
+# pyttsx3>=2.90
+
+# Optional: voice input (speech-to-text) + microphone
+# pip install SpeechRecognition PyAudio
+# SpeechRecognition>=3.10.0
+# PyAudio>=0.2.14
