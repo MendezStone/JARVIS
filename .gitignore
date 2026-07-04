@@ -164,3 +164,6 @@ dmypy.json
 # Pyre type checker
 .pyre/
 
+# JARVIS web app local persistence (personal data — never commit)
+web_app/data/
+

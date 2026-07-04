@@ -9,12 +9,14 @@ import json
 import os
 import time
 import threading
+from pathlib import Path
 from typing import Any, AsyncGenerator
 
 import anthropic
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 # ── App ───────────────────────────────────────────────────────────────────────
@@ -22,7 +24,20 @@ from pydantic import BaseModel
 app = FastAPI(title="JARVIS")
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 
-# ── In-memory store (persists while server is running) ────────────────────────
+STATIC_DIR = Path(__file__).parent / "static"
+app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+
+# Conversation history is capped to bound token usage/cost and stay under the
+# model's context window across a long-running session.
+MAX_HISTORY_MESSAGES = 60
+
+# ── Persistent store (JSON file, atomic writes) ────────────────────────────────
+# Survives process restarts (Render spin-down/wake) as long as the instance's
+# disk isn't wiped by a fresh deploy. Falls back to pure in-memory if the data
+# directory isn't writable.
+
+_DATA_DIR = Path(os.environ.get("JARVIS_DATA_DIR", Path(__file__).parent / "data"))
+_STORE_FILE = _DATA_DIR / "jarvis_store.json"
 
 _lock = threading.Lock()
 _facts: dict[str, str] = {}
@@ -30,6 +45,40 @@ _tasks: list[dict[str, Any]] = []
 _notes: list[dict[str, Any]] = []
 _messages: list[dict[str, Any]] = []  # full conversation history
 _next_ids = {"task": 1, "note": 1}
+
+
+def _load_store() -> None:
+    global _facts, _tasks, _notes, _messages, _next_ids
+    try:
+        data = json.loads(_STORE_FILE.read_text())
+    except (FileNotFoundError, json.JSONDecodeError):
+        return
+    _facts.update(data.get("facts", {}))
+    _tasks.extend(data.get("tasks", []))
+    _notes.extend(data.get("notes", []))
+    _messages.extend(data.get("messages", [])[-MAX_HISTORY_MESSAGES:])
+    _next_ids.update(data.get("next_ids", {}))
+
+
+def _save_store() -> None:
+    """Atomically persist state to disk. Callers must hold _lock."""
+    payload = {
+        "facts": _facts,
+        "tasks": _tasks,
+        "notes": _notes,
+        "messages": _messages[-MAX_HISTORY_MESSAGES:],
+        "next_ids": _next_ids,
+    }
+    try:
+        _DATA_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = _STORE_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(payload))
+        tmp.replace(_STORE_FILE)
+    except OSError:
+        pass  # best-effort persistence; in-memory state still works this run
+
+
+_load_store()
 
 # ── Claude client ─────────────────────────────────────────────────────────────
 
@@ -150,6 +199,7 @@ def _run_tool(name: str, inp: dict[str, Any]) -> str:
         with _lock:
             if action == "set":
                 _facts[inp["key"]] = inp["value"]
+                _save_store()
                 return f"Remembered '{inp['key']}'."
             if action == "get":
                 k = inp.get("key")
@@ -160,6 +210,7 @@ def _run_tool(name: str, inp: dict[str, Any]) -> str:
                 return "\n".join(f"{k}: {v}" for k, v in _facts.items()) or "Memory is empty."
             if action == "delete":
                 existed = _facts.pop(inp["key"], None)
+                _save_store()
                 return "Forgotten." if existed else "Nothing to forget."
 
     elif name == "manage_tasks":
@@ -169,6 +220,7 @@ def _run_tool(name: str, inp: dict[str, Any]) -> str:
                 tid = _next_ids["task"]
                 _next_ids["task"] += 1
                 _tasks.append({"id": tid, "text": inp["text"], "done": False})
+                _save_store()
                 return f"Added task #{tid}."
             if action == "list":
                 if not _tasks:
@@ -180,12 +232,16 @@ def _run_tool(name: str, inp: dict[str, Any]) -> str:
                 for t in _tasks:
                     if t["id"] == int(inp["id"]):
                         t["done"] = True
+                        _save_store()
                         return "Done."
                 return "No such task."
             if action == "remove":
                 before = len(_tasks)
                 _tasks[:] = [t for t in _tasks if t["id"] != int(inp["id"])]
-                return "Removed." if len(_tasks) < before else "No such task."
+                if len(_tasks) < before:
+                    _save_store()
+                    return "Removed."
+                return "No such task."
 
     elif name == "manage_notes":
         action = inp["action"]
@@ -199,6 +255,7 @@ def _run_tool(name: str, inp: dict[str, Any]) -> str:
                     "content": inp.get("content", ""),
                     "created": time.time(),
                 })
+                _save_store()
                 return f"Note #{nid} saved."
             if action == "list":
                 if not _notes:
@@ -218,7 +275,10 @@ def _run_tool(name: str, inp: dict[str, Any]) -> str:
                 nid = int(inp.get("id", 0))
                 before = len(_notes)
                 _notes[:] = [n for n in _notes if n["id"] != nid]
-                return "Deleted." if len(_notes) < before else f"No note #{nid}."
+                if len(_notes) < before:
+                    _save_store()
+                    return "Deleted."
+                return f"No note #{nid}."
 
     elif name == "get_weather":
         from urllib import request as _req
@@ -276,7 +336,25 @@ class ChatRequest(BaseModel):
     message: str
 
 
+def _trim_messages() -> None:
+    """Drop oldest turns once history exceeds the cap, cutting only at a clean
+    user-text boundary so a tool_use block is never separated from its
+    matching tool_result (which the API requires to stay paired)."""
+    if len(_messages) <= MAX_HISTORY_MESSAGES:
+        return
+    idx = len(_messages) - MAX_HISTORY_MESSAGES
+    while idx < len(_messages):
+        m = _messages[idx]
+        if m.get("role") == "user" and isinstance(m.get("content"), str):
+            _messages[:] = _messages[idx:]
+            return
+        idx += 1
+    # No safe boundary found this round; leave history as-is and retry later.
+
+
 async def _stream_response(user_message: str) -> AsyncGenerator[str, None]:
+    with _lock:
+        _trim_messages()
     _messages.append({"role": "user", "content": user_message})
 
     client = _client()
@@ -315,17 +393,20 @@ async def _stream_response(user_message: str) -> AsyncGenerator[str, None]:
                 elif etype == "message_stop":
                     msg = stream.get_final_message()
                     stop_reason = msg.stop_reason
-                    _messages.append({"role": "assistant", "content": msg.content})
+                    # Store plain dicts (not SDK objects) so history round-trips
+                    # cleanly through the JSON persistence layer.
+                    content = [b.model_dump() for b in msg.content]
+                    _messages.append({"role": "assistant", "content": content})
 
             if stop_reason == "tool_use":
                 tool_results = []
                 for block in _messages[-1]["content"]:
-                    if hasattr(block, "type") and block.type == "tool_use":
-                        result = _run_tool(block.name, block.input if isinstance(block.input, dict) else {})
-                        yield f"data: {json.dumps({'type': 'tool_result', 'name': block.name, 'result': result[:200]})}\n\n"
+                    if block.get("type") == "tool_use":
+                        result = _run_tool(block["name"], block.get("input") if isinstance(block.get("input"), dict) else {})
+                        yield f"data: {json.dumps({'type': 'tool_result', 'name': block['name'], 'result': result[:200]})}\n\n"
                         tool_results.append({
                             "type": "tool_result",
-                            "tool_use_id": block.id,
+                            "tool_use_id": block["id"],
                             "content": result,
                         })
                 _messages.append({"role": "user", "content": tool_results})
@@ -335,6 +416,10 @@ async def _stream_response(user_message: str) -> AsyncGenerator[str, None]:
                 continue
 
             break
+
+    with _lock:
+        _trim_messages()
+        _save_store()
 
     yield f"data: {json.dumps({'type': 'done'})}\n\n"
 
@@ -363,6 +448,7 @@ def get_memory():
 def delete_fact(key: str):
     with _lock:
         _facts.pop(key, None)
+        _save_store()
     return {"ok": True}
 
 
@@ -370,6 +456,7 @@ def delete_fact(key: str):
 def reset_conversation():
     with _lock:
         _messages.clear()
+        _save_store()
     return {"ok": True}
 
 
@@ -379,8 +466,19 @@ HTML = r"""<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1, viewport-fit=cover">
 <title>JARVIS</title>
+
+<!-- PWA / Add to Home Screen (iOS Safari + standard) -->
+<link rel="manifest" href="/static/manifest.json">
+<meta name="theme-color" content="#050a0a">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="JARVIS">
+<link rel="icon" href="/static/icon-192.png" sizes="192x192" type="image/png">
+<link rel="icon" href="/static/icon-512.png" sizes="512x512" type="image/png">
+<link rel="apple-touch-icon" href="/static/icon-180.png">
 <style>
   :root {
     --primary: #00ffff;
@@ -401,12 +499,16 @@ HTML = r"""<!DOCTYPE html>
     background: repeating-linear-gradient(0deg, transparent, transparent 2px, rgba(0,0,0,0.03) 2px, rgba(0,0,0,0.03) 4px);
   }
 
-  .app { display: flex; flex-direction: column; height: 100vh; max-width: 700px; margin: 0 auto; }
+  .app {
+    display: flex; flex-direction: column; height: 100vh; height: 100dvh; max-width: 700px; margin: 0 auto;
+    padding-left: env(safe-area-inset-left); padding-right: env(safe-area-inset-right);
+  }
 
-  /* Header */
+  /* Header — padded for the iPhone status bar / notch when installed standalone */
   header {
     display: flex; align-items: center; justify-content: space-between;
-    padding: 10px 16px; border-bottom: 1px solid rgba(0,255,255,0.2);
+    padding: calc(10px + env(safe-area-inset-top)) 16px 10px;
+    border-bottom: 1px solid rgba(0,255,255,0.2);
     background: rgba(0,20,20,0.9); backdrop-filter: blur(8px);
     position: sticky; top: 0; z-index: 10;
   }
@@ -456,9 +558,10 @@ HTML = r"""<!DOCTYPE html>
   }
   .tool-status::before { content: '⚙'; margin-right: 6px; color: var(--primary); }
 
-  /* Input */
+  /* Input — padded for the iPhone home indicator when installed standalone */
   .input-area {
-    padding: 12px 16px; border-top: 1px solid rgba(0,255,255,0.2);
+    padding: 12px 16px calc(12px + env(safe-area-inset-bottom));
+    border-top: 1px solid rgba(0,255,255,0.2);
     background: rgba(0,20,20,0.95); display: flex; gap: 8px; align-items: flex-end;
   }
   textarea {
@@ -510,14 +613,15 @@ HTML = r"""<!DOCTYPE html>
   .panel-close { position: absolute; top: 12px; right: 12px; background: none; border: none; color: var(--text-dim); cursor: pointer; font-size: 18px; }
   .panel-close:hover { color: var(--primary); }
 
-  /* Wake word indicator */
-  .wake-indicator {
+  /* One-time toast (e.g. dictation tip, install prompt) */
+  .voice-tip {
     position: fixed; bottom: 80px; left: 50%; transform: translateX(-50%);
-    background: rgba(0,20,20,0.95); border: 1px solid var(--primary);
-    color: var(--primary); padding: 6px 16px; font-size: 10px; letter-spacing: 3px;
-    pointer-events: none; opacity: 0; transition: opacity 0.3s; border-radius: 2px;
+    max-width: 90%; text-align: center;
+    background: rgba(0,20,20,0.97); border: 1px solid var(--primary);
+    color: var(--text); padding: 8px 16px; font-size: 11px; letter-spacing: 0.5px;
+    opacity: 0; transition: opacity 0.3s; border-radius: 2px; z-index: 50;
   }
-  .wake-indicator.show { opacity: 1; }
+  .voice-tip.show { opacity: 1; }
 
   /* Bracket corners */
   .bracket { position: relative; }
@@ -554,7 +658,7 @@ HTML = r"""<!DOCTYPE html>
     <div class="welcome">
       <div class="big">J·A·R·V·I·S</div>
       <div class="sub">ONLINE — READY FOR YOUR COMMAND</div>
-      <div class="hint">
+      <div class="hint" id="welcomeHint">
         Type a message or tap 🎤 to speak<br>
         Try: <kbd>What's the weather?</kbd> &nbsp; <kbd>Set a reminder</kbd> &nbsp; <kbd>Remember my name is ___</kbd>
       </div>
@@ -586,7 +690,7 @@ HTML = r"""<!DOCTYPE html>
   </div>
 </div>
 
-<div class="wake-indicator" id="wakeIndicator">JARVIS ACTIVATED</div>
+<div class="voice-tip" id="voiceTip"></div>
 
 <script>
 const $ = id => document.getElementById(id);
@@ -635,10 +739,51 @@ $('resetBtn').addEventListener('click', async () => {
   </div>`;
 });
 
-// ── Voice input (Web Speech API) ──────────────────────────────────────────
+// ── One-time toast helper (used for the dictation + install tips below) ────
+function showTipOnce(key, text, delayMs, durationMs = 6000) {
+  if (localStorage.getItem(key)) return;
+  localStorage.setItem(key, '1');
+  const tip = $('voiceTip');
+  setTimeout(() => {
+    tip.textContent = text;
+    tip.classList.add('show');
+    setTimeout(() => tip.classList.remove('show'), durationMs);
+  }, delayMs);
+}
+function showVoiceTipOnce(text) {
+  showTipOnce('jarvis_voice_tip_seen', text, 7000);
+}
+
+// ── Add to Home Screen nudge (Safari tab, not yet installed) ───────────────
+const isStandalone = window.navigator.standalone === true
+  || window.matchMedia('(display-mode: standalone)').matches;
+const isIOS = /iP(hone|ad|od)/.test(navigator.userAgent);
+if (isIOS && !isStandalone) {
+  showTipOnce(
+    'jarvis_a2hs_tip_seen',
+    'Tip: tap Share → Add to Home Screen to install JARVIS as an app on your iPhone.',
+    900,
+  );
+}
+
+// ── Voice input (Web Speech API) ───────────────────────────────────────────
+// iOS Safari (the primary target here) does not implement SpeechRecognition,
+// so the custom mic button is unavailable there. iOS still has a real,
+// on-device dictation mic built into the keyboard itself — point users at
+// that instead of leaving them with a silently vanished button.
 function setupVoice() {
   const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
-  if (!SR) { micBtn.style.display = 'none'; return; }
+  if (!SR) {
+    micBtn.style.display = 'none';
+    const hint = $('welcomeHint');
+    if (hint) {
+      hint.innerHTML = `Type a message, or tap the 🎤 on your keyboard to dictate<br>
+        Try: <kbd>What's the weather?</kbd> &nbsp; <kbd>Set a reminder</kbd> &nbsp; <kbd>Remember my name is ___</kbd>`;
+    }
+    input.placeholder = 'Ask JARVIS, or tap 🎤 on your keyboard to dictate…';
+    showVoiceTipOnce('Tip: tap the 🎤 on your keyboard to dictate — JARVIS listens for text either way.');
+    return;
+  }
   recognition = new SR();
   recognition.lang = 'en-US';
   recognition.continuous = false;
@@ -840,3 +985,8 @@ loadMemory();
 @app.get("/")
 def index():
     return HTMLResponse(HTML)
+
+
+@app.get("/favicon.ico")
+def favicon():
+    return FileResponse(STATIC_DIR / "favicon.png")
