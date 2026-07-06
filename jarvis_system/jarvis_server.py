@@ -8,6 +8,8 @@ on disk, and optionally speaks replies through ElevenLabs TTS.
 Environment variables:
     JARVIS_API_KEY          Gemini API key (required for LLM replies)
     JARVIS_ELEVENLABS_KEY   ElevenLabs API key (optional, enables voice)
+    JARVIS_MODEL            Gemini model id (default: gemini-2.5-flash)
+    JARVIS_VOICE_ID         ElevenLabs voice id (default: built-in voice)
 """
 import os
 import json
@@ -20,7 +22,9 @@ JARVIS_DIR = os.path.join(os.path.expanduser("~"), "jarvis_system")
 MEMORY_PATH = os.path.join(JARVIS_DIR, "memory.json")
 # Use Environment Variables for security
 ELEVENLABS_API_KEY = os.environ.get("JARVIS_ELEVENLABS_KEY")
-VOICE_ID = "av1BMOR1GPgThz9p4fLo"
+VOICE_ID = os.environ.get("JARVIS_VOICE_ID", "av1BMOR1GPgThz9p4fLo")
+# gemini-1.5-flash was retired by Google in 2025 — default to a live model
+MODEL = os.environ.get("JARVIS_MODEL", "gemini-2.5-flash")
 
 os.makedirs(JARVIS_DIR, exist_ok=True)
 app = Flask(__name__)
@@ -64,7 +68,7 @@ def call_llm_api(command, history):
         # Timeouts are critical: (connection_timeout, read_timeout)
         response = requests.post(
             url,
-            json={"model": "gemini-1.5-flash", "messages": messages, "temperature": 0.7},
+            json={"model": MODEL, "messages": messages, "temperature": 0.7},
             headers=headers,
             timeout=(3, 25),
         )

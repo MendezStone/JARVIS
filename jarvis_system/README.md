@@ -21,6 +21,8 @@ them permanent):
 ```bash
 export JARVIS_API_KEY="your-gemini-api-key"           # required
 export JARVIS_ELEVENLABS_KEY="your-elevenlabs-key"    # optional (voice)
+export JARVIS_MODEL="gemini-2.5-flash"                # optional (default shown)
+export JARVIS_VOICE_ID="av1BMOR1GPgThz9p4fLo"         # optional (default shown)
 ```
 
 ## Run
